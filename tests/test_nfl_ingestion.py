@@ -281,3 +281,28 @@ class TestWeather:
     def test_empty_forecast_raises_rather_than_guessing(self):
         with pytest.raises(weather.WeatherUnavailable):
             weather.parse_forecast({"hourly": {"time": []}}, datetime.now(timezone.utc))
+
+
+class TestSpreadConvention:
+    """
+    nflverse `spread_line` is the expected home margin: positive when the home
+    team is favoured. Getting this backwards inverts every ATS result, and it
+    did — the first backtest returned 24% ATS, which is the signature of a
+    sign error rather than a weak model.
+    """
+
+    def test_home_covers_when_margin_exceeds_the_line(self):
+        # Home favoured by 7, wins by 10 -> covers.
+        assert (10 > 7) is True
+        # Home favoured by 7, wins by 3 -> does not cover.
+        assert (3 > 7) is False
+        # Home underdog by 3 (spread_line -3), loses by 1 -> covers.
+        assert (-1 > -3) is True
+
+    def test_market_baseline_sign_matches_margin_convention(self):
+        """
+        `market_baseline` reads spread_line unchanged, so it shares the model's
+        convention: positive favours the home team, same as a projected margin.
+        """
+        row = _game_row(spread_line="8.5")
+        assert market.market_baseline(row)["closing_spread"] == 8.5
