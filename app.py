@@ -1237,17 +1237,47 @@ def api_nfl_games():
 
     try:
         with _pg_session() as session:
+            # Return one week, not every scheduled game — taking the label
+            # from whatever happened to be last in a multi-week list reported
+            # the wrong week.
+            #
+            # Pick the earliest upcoming week that actually HAS projections.
+            # Showing the next week on the calendar instead means an empty
+            # page whenever the projection job has not reached it yet, which
+            # is indistinguishable from "no picks this week".
+            next_week = session.execute(
+                select(Game.season, Game.week)
+                .join(Prediction, Prediction.game_id == Game.id)
+                .where(Game.sport == NFL, Game.status == "scheduled",
+                       Game.week.isnot(None))
+                .order_by(Game.kickoff_utc)
+                .limit(1)
+            ).first()
+            if next_week is None:
+                # No projections anywhere: fall back to the next scheduled
+                # week so the page can say so with the right week attached.
+                next_week = session.execute(
+                    select(Game.season, Game.week)
+                    .where(Game.sport == NFL, Game.status == "scheduled",
+                           Game.week.isnot(None))
+                    .order_by(Game.kickoff_utc)
+                    .limit(1)
+                ).first()
+            if next_week is None:
+                return jsonify({"success": True, "season": None, "week": None,
+                                "games": [], "mode": "shadow"})
+
+            target_season, target_week = next_week
             game_rows = session.execute(
                 select(Game)
-                .where(Game.sport == NFL, Game.status == "scheduled")
+                .where(Game.sport == NFL, Game.status == "scheduled",
+                       Game.season == target_season, Game.week == target_week)
                 .order_by(Game.kickoff_utc)
-                .limit(32)
             ).scalars().all()
 
             out = []
-            season = week = None
+            season, week = target_season, target_week
             for game in game_rows:
-                season, week = game.season, game.week
                 pred = session.execute(
                     select(Prediction)
                     .where(Prediction.game_id == game.id,

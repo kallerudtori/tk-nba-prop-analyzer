@@ -58,6 +58,20 @@ not be able to take the web service down with it.
 | `*/15 0-4 * * 1,2` | `python -m jobs.capture_lines --mode closing` | Closing capture for SNF/MNF |
 | `30 23 * * 3,4,5` | `python -m jobs.refresh_injuries --season YYYY --week N` | Wed/Thu/Fri practice reports |
 | `0 9 * * 2` | `python -m jobs.weekly_grade --sport nfl` | Grade, compute CLV, refit, changelog |
+| `0 11 * * 2` | `python -m jobs.project_week --season YYYY --week N` | Project the week, write predictions, then join the market |
+
+### The projection job
+
+`jobs/project_week.py` is what turns the model into output: without it the
+NFL page queries a table nothing writes to. It runs the pipeline in the order
+the whole system depends on — ratings from games already played, projections
+written to the database, explanations generated from the attribution, and
+only then the market fetched and joined. The separation is structural, not a
+convention: the function that projects never receives an odds client.
+
+Run it after the grading job so the week starts from freshly graded
+calibration. `--skip-odds` projects without spending credits, which is the
+right flag for a dry run.
 
 ### Why the odds schedule looks like this
 

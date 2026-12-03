@@ -1,0 +1,393 @@
+"""
+Weekly projection job — the piece that turns the model into output.
+
+Runs in the pipeline order the whole system is built around, and the order is
+visible in the code rather than merely intended:
+
+    1. ingest schedule and build ratings from games ALREADY PLAYED
+    2. project each game and WRITE THE PREDICTION           <- no odds in scope
+    3. generate the explanation from the attribution        <- still no odds
+    4. only now fetch the market and join it
+    5. compute edge = projection - market, downstream
+
+Steps 1-3 happen inside `_project_and_store`, which never receives an odds
+client. Step 4 opens one. If that separation is ever broken,
+`store_prediction` raises on the feature snapshot and
+`tests/test_anti_anchoring.py` fails on the import graph.
+
+Scheduled on Railway, Tuesday after the grading job:
+
+    python -m jobs.project_week --season 2026 --week 14
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from datetime import datetime, timezone
+
+import pandas as pd
+from sqlalchemy import select
+
+from core.config import NFL
+from core.db import session_scope
+from core.explanations import build as build_explanation
+from core.models import Game, ModelVersion, Prediction
+from core.predictions import attach_explanation, store_prediction
+from nfl import nflverse, schedule
+from nfl.model import game_model, totals
+from nfl.model.features import RATING_COLUMNS, team_game_rows
+from nfl.model.ratings import compute_ratings, matchup_features
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+logger = logging.getLogger("project_week")
+
+TRAIN_SEASONS = 6          # seasons of history used to fit the margin model
+
+
+def ensure_totals_version(session, params: dict) -> ModelVersion:
+    """
+    The totals champion, also in shadow mode.
+
+    Walk-forward 2009-2025: RMSE 13.597 vs market 13.253 (a smaller gap than
+    the sides model managed), full-slate 51.0% which fails, and a rising
+    edge-threshold curve whose top bucket hits 56.2% on n=381 with a 95%
+    interval of [51.1%, 61.1%]. That interval contains the 52.4% break-even,
+    so the edge is consistent with the data but not demonstrated by it, and
+    a 5.2% rise against a 5.0% noise band is too close to call. Shadow mode
+    tracks it on live CLV instead of acting on it.
+    """
+    version = params.get("version", totals.MODEL_VERSION)
+    existing = session.execute(
+        select(ModelVersion).where(
+            ModelVersion.sport == NFL, ModelVersion.kind == "game",
+            ModelVersion.version == f"totals-{version}",
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return existing
+    model_version = ModelVersion(
+        sport=NFL, kind="game", version=f"totals-{version}", status="challenger",
+        params=params, feature_list=list(totals.FEATURE_ORDER),
+        notes=(
+            "Totals, shadow mode. Walk-forward 2009-2025: RMSE 13.597 vs "
+            "market 13.253; full slate 51.0% (fails); top edge bucket 56.2% "
+            "on n=381, CI [51.1%, 61.1%] which includes the 52.4% "
+            "break-even. Promising, not demonstrated. ~1.2 qualifying games "
+            "per week at that threshold."
+        ),
+    )
+    session.add(model_version)
+    session.flush()
+    return model_version
+
+
+def ensure_model_version(session, params: dict) -> ModelVersion:
+    """
+    Get the champion game model, creating it on first run.
+
+    A new champion is created in shadow mode: `is_shadow` on its predictions
+    means they are published and graded but never staked. The backtest found
+    no edge on sides, so shadow is the correct default and promotion has to be
+    earned on live CLV rather than assumed at deploy time.
+    """
+    version = params.get("version", game_model.MODEL_VERSION)
+    existing = session.execute(
+        select(ModelVersion).where(
+            ModelVersion.sport == NFL, ModelVersion.kind == "game",
+            ModelVersion.version == version,
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return existing
+
+    model_version = ModelVersion(
+        sport=NFL, kind="game", version=version, status="champion",
+        params=params, feature_list=list(game_model.FEATURE_ORDER),
+        notes=(
+            "Shadow mode. Walk-forward 2009-2025 over 4,630 out-of-sample "
+            "games: RMSE 13.665 vs market 13.117, ATS 50.3% "
+            "[48.9%, 51.8%] against a 52.4% break-even, flat edge-threshold "
+            "curve. No demonstrated edge; publishes projections and captures "
+            "CLV, recommends no stakes."
+        ),
+    )
+    session.add(model_version)
+    session.flush()
+    return model_version
+
+
+def _season_team_games(season: int) -> pd.DataFrame:
+    """Team-game aggregates for a season, from cache when available."""
+    import os
+    path = f"/tmp/nflverse-cache/agg/team_games_{season}.parquet"
+    if os.path.exists(path):
+        return pd.read_parquet(path)
+    rows = team_game_rows(nflverse.load_play_by_play(season))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rows.to_parquet(path, index=False)
+    return rows
+
+
+def fit_model(sched: pd.DataFrame, season: int) -> game_model.GameModel:
+    """Fit the margin model on completed seasons before `season`."""
+    rows, margins = [], []
+    prior = None
+    for train_season in range(season - TRAIN_SEASONS, season):
+        try:
+            tg = _season_team_games(train_season)
+        except Exception as exc:
+            logger.warning("skipping %s: %s", train_season, exc)
+            continue
+        ratings = compute_ratings(tg, prior)
+        played = sched[(sched["season"] == train_season) & sched["home_score"].notna()]
+        for _, g in played.iterrows():
+            feats = _features(g, ratings)
+            if feats:
+                rows.append(feats)
+                margins.append(float(g["home_score"] - g["away_score"]))
+        prior = ratings
+    logger.info("fitting margin model on %d completed games", len(rows))
+    return game_model.fit(rows, margins)
+
+
+def _features(game_row, ratings) -> dict | None:
+    """Matchup + situational inputs. Contains no market data, by construction."""
+    home, away = game_row.get("home_team"), game_row.get("away_team")
+    if not home or not away:
+        return None
+    feats = matchup_features(ratings, home, away, metrics=RATING_COLUMNS)
+    feats.update(schedule.situational_features(dict(game_row)))
+    wind = game_row.get("wind")
+    try:
+        feats["wind_mph"] = float(wind) if wind not in (None, "", "NA") else 0.0
+    except (TypeError, ValueError):
+        feats["wind_mph"] = 0.0
+    return feats
+
+
+def _pace(tg) -> dict:
+    """Plays per game by team. Pace matters for totals and cancels for margins."""
+    if tg is None or len(tg) == 0:
+        return {}
+    return tg.groupby("team")["off_plays"].mean().to_dict()
+
+
+def fit_totals(sched, season: int) -> "totals.TotalsModel":
+    rows, ys, prior = [], [], None
+    for train_season in range(season - TRAIN_SEASONS, season):
+        try:
+            tg = _season_team_games(train_season)
+        except Exception:
+            continue
+        ratings = compute_ratings(tg, prior)
+        pace = _pace(tg)
+        played = sched[(sched["season"] == train_season) & sched["home_score"].notna()]
+        for _, g in played.iterrows():
+            f = _totals_features(g, ratings, pace)
+            if f:
+                rows.append(f)
+                ys.append(float(g["home_score"] + g["away_score"]))
+        prior = ratings
+    return totals.fit(rows, ys)
+
+
+def _totals_features(row, ratings, pace) -> dict | None:
+    home, away = row.get("home_team"), row.get("away_team")
+    if not home or not away:
+        return None
+    sit = schedule.situational_features(dict(row))
+    sit["combined_pace"] = pace.get(home, 63.0) + pace.get(away, 63.0)
+    wind = row.get("wind")
+    try:
+        sit["wind_mph"] = float(wind) if wind not in (None, "", "NA") else 0.0
+    except (TypeError, ValueError):
+        sit["wind_mph"] = 0.0
+    return totals.normalise_features(ratings, home, away, sit)
+
+
+def _project_totals(session, *, model, model_version, games, ratings, sched, pace) -> int:
+    """Totals projections, written before any line is fetched."""
+    written = 0
+    by_id = {r["game_id"]: r for _, r in sched.iterrows()}
+    for game in games:
+        row = by_id.get(game.source_game_id)
+        if row is None:
+            continue
+        feats = _totals_features(row, ratings, pace)
+        if feats is None:
+            continue
+        proj = totals.predict(model, feats)
+        prediction = store_prediction(
+            session, sport=NFL, game_id=game.id,
+            model_version_id=model_version.id, target="total",
+            subject=f"{game.away_team} @ {game.home_team}",
+            projection=proj.total, feature_snapshot=proj.features,
+            attribution=proj.attribution, is_shadow=True,
+        )
+        explanation = build_explanation(
+            proj.attribution, proj.features,
+            subject=f"the combined total in {game.away_team} @ {game.home_team}",
+            units="points",
+        )
+        attach_explanation(session, prediction.id, explanation.as_dict())
+        written += 1
+    return written
+
+
+def _project_and_store(session, *, model, model_version, games, ratings, sched) -> int:
+    """
+    Steps 2 and 3: project, persist, explain. No odds client is in scope here.
+
+    The prediction is committed before anything fetches a line, which is the
+    whole anti-anchoring guarantee — not a convention but the order of
+    operations in this function.
+    """
+    written = 0
+    by_source_id = {r["game_id"]: r for _, r in sched.iterrows()}
+
+    for game in games:
+        row = by_source_id.get(game.source_game_id)
+        if row is None:
+            continue
+        feats = _features(row, ratings)
+        if feats is None:
+            continue
+
+        projection = game_model.predict(model, feats)
+
+        prediction = store_prediction(
+            session, sport=NFL, game_id=game.id,
+            model_version_id=model_version.id,
+            target="spread", subject=game.home_team,
+            projection=projection.margin,
+            win_probability=projection.win_probability,
+            feature_snapshot=projection.features,
+            attribution=projection.attribution,
+            is_shadow=True,          # no edge demonstrated; see model notes
+        )
+
+        # Margin is home-positive, so the subject must name the home team or
+        # "+10.0 for CIN @ BUF" leaves the reader guessing who is favoured.
+        explanation = build_explanation(
+            projection.attribution, projection.features,
+            subject=f"{game.home_team} (home vs {game.away_team})", units="points",
+        )
+        attach_explanation(session, prediction.id, explanation.as_dict())
+        written += 1
+
+    return written
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--season", type=int, required=True)
+    ap.add_argument("--week", type=int, required=True)
+    ap.add_argument("--skip-odds", action="store_true",
+                    help="project only; do not spend Odds API credits")
+    args = ap.parse_args()
+
+    raw = nflverse.load_schedules(force=True)
+    sched = pd.DataFrame(raw)
+    for col in ("season", "week", "home_score", "away_score"):
+        sched[col] = pd.to_numeric(sched[col], errors="coerce")
+
+    with session_scope() as session:
+        # ── 1. schedule and ratings from games already played ───────────
+        schedule.upsert_games(session, raw, seasons={args.season})
+
+        model = fit_model(sched, args.season)
+        model_version = ensure_model_version(session, model.as_params())
+        logger.info("model %s: HFA %+.2f, sigma %.2f, trained on %d games",
+                    model_version.version, model.intercept, model.sigma,
+                    model.n_train)
+
+        current = _season_team_games(args.season)
+        played = current[current["week"] < args.week]
+        ratings = compute_ratings(played, None)
+        logger.info("ratings built from %d team-games before week %d",
+                    len(played), args.week)
+
+        games = session.execute(
+            select(Game).where(
+                Game.sport == NFL, Game.season == args.season, Game.week == args.week,
+            )
+        ).scalars().all()
+        if not games:
+            logger.warning("no games found for %s week %s", args.season, args.week)
+            return 0
+
+        # ── 2 & 3. project, store, explain — still no odds in scope ─────
+        week_rows = sched[(sched["season"] == args.season) & (sched["week"] == args.week)]
+        written = _project_and_store(
+            session, model=model, model_version=model_version,
+            games=games, ratings=ratings, sched=week_rows,
+        )
+        logger.info("stored %d margin projections with explanations", written)
+
+        # Totals, same pipeline order: projected and written before any line.
+        totals_model = fit_totals(sched, args.season)
+        totals_version = ensure_totals_version(session, totals_model.as_params())
+        pace = _pace(played)
+        t_written = _project_totals(
+            session, model=totals_model, model_version=totals_version,
+            games=games, ratings=ratings, sched=week_rows, pace=pace,
+        )
+        logger.info("stored %d totals projections", t_written)
+
+    if args.skip_odds:
+        logger.info("--skip-odds set; market join skipped")
+        return 0
+
+    # ── 4 & 5. market join, in a separate transaction after the above ──
+    return _join_market(args.season, args.week)
+
+
+def _join_market(season: int, week: int) -> int:
+    """
+    Fetch the market and snapshot it against already-stored predictions.
+
+    Deliberately a separate function, opened after projections are committed.
+    No pick is created: the game model is in shadow mode, so the market is
+    captured for CLV and displayed for reference only.
+    """
+    from core.credits import BudgetExceeded
+    from core.odds_client import OddsApiError, OddsClient
+    from core.snapshots import PICK, parse_event_payload, record_snapshots
+
+    with session_scope() as session:
+        client = OddsClient(session)
+        try:
+            response = client.get_game_lines(NFL)
+        except BudgetExceeded as exc:
+            logger.error("%s", exc)
+            return 2
+        except OddsApiError as exc:
+            logger.error("odds fetch failed, projections are already stored: %s", exc)
+            return 1
+
+        captured = 0
+        for event in response.data or []:
+            game = session.execute(
+                select(Game).where(
+                    Game.sport == NFL, Game.season == season, Game.week == week,
+                    Game.odds_event_id == event.get("id"),
+                )
+            ).scalar_one_or_none()
+            rows = parse_event_payload(event, book_filter="draftkings")
+            if not rows:
+                continue
+            record_snapshots(
+                session, sport=NFL, odds_event_id=event["id"], rows=rows,
+                snapshot_type=PICK, game=game, api_call_id=response.call_id,
+                captured_at=datetime.now(timezone.utc),
+            )
+            captured += len(rows)
+
+        logger.info("captured %d market snapshots for %d credits",
+                    captured, response.credits_charged)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
