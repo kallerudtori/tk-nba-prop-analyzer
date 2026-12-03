@@ -120,15 +120,3 @@ def staked_units(
     units = f * fraction * max(0.0, min(1.0, calibration_scale))
     # Express in "units" where 1 unit = 1% of bankroll, then hard-cap.
     return round(min(units * 100.0, max_units), 3)
-
-
-# ── Scoring ──────────────────────────────────────────────────────────────────
-
-def brier_score(prob: float, outcome: int) -> float:
-    """Squared error of a probabilistic forecast. Lower is better; 0.25 = coin flip."""
-    return (prob - outcome) ** 2
-
-
-def log_loss(prob: float, outcome: int, clip: float = 1e-6) -> float:
-    p = max(clip, min(1.0 - clip, prob))
-    return -(math.log(p) if outcome else math.log(1.0 - p))

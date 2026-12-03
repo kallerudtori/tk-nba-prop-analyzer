@@ -488,3 +488,80 @@ class CalibrationSnapshot(Base):
     )
 
     __table_args__ = (Index("ix_calib_model_asof", "model_version_id", "as_of"),)
+
+
+# ── NFL ingestion ────────────────────────────────────────────────────────────
+
+class InjurySnapshot(Base):
+    """
+    One observation of a player's injury report, at a point in the week.
+
+    Append-one-per-practice-day rather than one row per player-week, because
+    the Wed/Thu/Fri trajectory is the predictive part and nflverse only
+    publishes a single collapsed weekly value. Polling the feed on each
+    practice day and storing what it said reconstructs the series going
+    forward — the same approach as closing-line capture, for the same reason:
+    the history cannot be bought, so we build it.
+
+    `practice_day` is NULL for an off-cycle observation (Mon/Tue), which is
+    kept but excluded from the trajectory.
+    """
+    __tablename__ = "injury_snapshots"
+
+    id: Mapped[int] = _pk()
+    season: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    week: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    gsis_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    practice_day: Mapped[str | None] = mapped_column(String(4))
+
+    team: Mapped[str | None] = mapped_column(String(8), index=True)
+    player_name: Mapped[str | None] = mapped_column(String(120))
+    position: Mapped[str | None] = mapped_column(String(8))
+
+    report_status: Mapped[str | None] = mapped_column(String(16))
+    practice_status: Mapped[str | None] = mapped_column(String(4))
+    primary_injury: Mapped[str | None] = mapped_column(String(80))
+    secondary_injury: Mapped[str | None] = mapped_column(String(80))
+
+    observed_at: Mapped[datetime] = _created()
+
+    __table_args__ = (
+        UniqueConstraint(
+            "season", "week", "gsis_id", "practice_day", name="uq_injury_day"
+        ),
+        Index("ix_injury_season_week_team", "season", "week", "team"),
+    )
+
+
+class WeatherObservation(Base):
+    """
+    Forecast or observed conditions for one game, captured at a point in time.
+
+    Forecasts move, so this is a time series rather than a single row: the
+    conditions we projected against on Thursday are not necessarily what the
+    game was played in, and a prediction's feature snapshot must reflect what
+    was known then. `is_indoor` records that the lookup was skipped rather
+    than that the weather happened to be calm.
+    """
+    __tablename__ = "weather_observations"
+
+    id: Mapped[int] = _pk()
+    game_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("games.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    is_indoor: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+
+    wind_mph: Mapped[float | None] = mapped_column(Numeric(6, 2))
+    wind_gust_mph: Mapped[float | None] = mapped_column(Numeric(6, 2))
+    temperature_f: Mapped[float | None] = mapped_column(Numeric(6, 2))
+    precipitation_prob: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    precipitation_mm: Mapped[float | None] = mapped_column(Numeric(7, 2))
+
+    source: Mapped[str] = mapped_column(String(24), nullable=False, server_default="open-meteo")
+    hours_to_kickoff: Mapped[int | None] = mapped_column(Integer)
+    observed_at: Mapped[datetime] = _created()
+
+    game = relationship("Game")
+
+    __table_args__ = (Index("ix_weather_game_observed", "game_id", "observed_at"),)

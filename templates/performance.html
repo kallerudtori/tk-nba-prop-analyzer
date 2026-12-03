@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Model Performance</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<header class="app-header">
+  <div class="header-left">
+    <span class="logo-icon">📊</span>
+    <h1 class="app-title">Model Performance</h1>
+    <span class="header-subtitle">{{ current_season }} Season</span>
+  </div>
+  <div class="header-center">
+    <nav class="page-nav">
+      <a href="/"            class="page-nav-btn">Props</a>
+      <a href="/lines"       class="page-nav-btn">Game Lines</a>
+      <a href="/nfl"         class="page-nav-btn">NFL</a>
+      <a href="/performance" class="page-nav-btn active">Performance</a>
+      <a href="/settle"      class="page-nav-btn">Settle Bets</a>
+    </nav>
+  </div>
+  <div class="header-right">
+    <div id="credit-badge" class="quota-badge hidden">
+      <span class="quota-icon">⚡</span>
+      <span id="credit-text">—</span>
+    </div>
+  </div>
+</header>
+
+<main class="lines-main">
+
+  <!-- Status banner: states plainly what the system is currently doing. -->
+  <div id="mode-banner" class="top-pick-banner">
+    <div class="tp-content">
+      <div class="tp-label">Current mode</div>
+      <div class="tp-pick" id="mode-title">Loading…</div>
+      <div class="tp-analysis" id="mode-detail"></div>
+    </div>
+  </div>
+
+  <section class="sidebar-section">
+    <div class="section-header"><h2>Closing line value</h2></div>
+    <p class="muted-text small">
+      The primary signal. At 272 games a season, win/loss cannot separate a
+      55% edge from a 52% one — CLV resolves in weeks instead.
+    </p>
+    <div class="summary-grid" id="clv-summary"></div>
+    <canvas id="clv-chart" height="90"></canvas>
+  </section>
+
+  <section class="sidebar-section">
+    <div class="section-header"><h2>Calibration</h2></div>
+    <p class="muted-text small">
+      When the model says 65%, does it happen 65% of the time? Until this is
+      established, Kelly stakes are scaled to zero.
+    </p>
+    <div class="summary-grid" id="calibration-summary"></div>
+    <canvas id="reliability-chart" height="110"></canvas>
+  </section>
+
+  <section class="sidebar-section">
+    <div class="section-header"><h2>Record by bucket</h2></div>
+    <p class="muted-text small">
+      Every hit rate carries a 95% interval. At these sample sizes the
+      interval usually contains both "sharp" and "coin flip", and a bare
+      percentage hides that.
+    </p>
+    <div id="buckets-container"></div>
+  </section>
+
+  <section class="sidebar-section">
+    <div class="section-header"><h2>Model changelog</h2></div>
+    <div id="changelog-container"></div>
+  </section>
+
+  <section class="sidebar-section">
+    <div class="section-header"><h2>Odds API credits</h2></div>
+    <div class="summary-grid" id="credit-summary"></div>
+  </section>
+
+</main>
+
+<script src="/static/js/performance.js"></script>
+</body>
+</html>

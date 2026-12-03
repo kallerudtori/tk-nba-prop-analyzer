@@ -16,7 +16,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 
-from core.odds_math import brier_score, log_loss
+from core.scoring import brier_score, log_loss
 
 logger = logging.getLogger(__name__)
 

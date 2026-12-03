@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Modules that form projections. Every new projection module must be added here
 # — that is the point of the list, and a projection module absent from it is a
 # gap in the guarantee, not a module exempt from it.
-PROJECTION_MODULES = ["core.predictions", "core.anchoring"]
+PROJECTION_MODULES = ["core.predictions", "core.anchoring", "core.explanations"]
 
 # Packages whose entire contents are projection code, discovered dynamically so
 # a new NFL model file cannot silently escape the check by not being listed.
