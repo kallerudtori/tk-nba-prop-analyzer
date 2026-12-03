@@ -44,6 +44,10 @@ logger = logging.getLogger("project_week")
 
 TRAIN_SEASONS = 6          # seasons of history used to fit the margin model
 
+# Below this, refuse to fit rather than publish projections from a model that
+# learned nothing. Roughly two seasons.
+MIN_TRAIN_GAMES = 500
+
 
 def ensure_totals_version(session, params: dict) -> ModelVersion:
     """
@@ -132,12 +136,14 @@ def _season_team_games(season: int) -> pd.DataFrame:
 def fit_model(sched: pd.DataFrame, season: int) -> game_model.GameModel:
     """Fit the margin model on completed seasons before `season`."""
     rows, margins = [], []
+    failed_seasons: list[str] = []
     prior = None
     for train_season in range(season - TRAIN_SEASONS, season):
         try:
             tg = _season_team_games(train_season)
         except Exception as exc:
             logger.warning("skipping %s: %s", train_season, exc)
+            failed_seasons.append(f"{train_season}: {exc}")
             continue
         ratings = compute_ratings(tg, prior)
         played = sched[(sched["season"] == train_season) & sched["home_score"].notna()]
@@ -147,6 +153,17 @@ def fit_model(sched: pd.DataFrame, season: int) -> game_model.GameModel:
                 rows.append(feats)
                 margins.append(float(g["home_score"] - g["away_score"]))
         prior = ratings
+    # A model fitted on nothing still produces numbers — HFA 0.00 and every
+    # coefficient zero — and would publish them as projections. An earlier
+    # version swallowed per-season load failures and did exactly that before
+    # crashing later for an unrelated reason. Refuse instead.
+    if len(rows) < MIN_TRAIN_GAMES:
+        raise RuntimeError(
+            f"only {len(rows)} training games available (need "
+            f"{MIN_TRAIN_GAMES}); refusing to fit a model on this. "
+            + (f"Seasons that failed to load: {'; '.join(failed_seasons)}"
+               if failed_seasons else "No season data loaded at all.")
+        )
     logger.info("fitting margin model on %d completed games", len(rows))
     return game_model.fit(rows, margins)
 
@@ -189,6 +206,11 @@ def fit_totals(sched, season: int) -> "totals.TotalsModel":
                 rows.append(f)
                 ys.append(float(g["home_score"] + g["away_score"]))
         prior = ratings
+    if len(rows) < MIN_TRAIN_GAMES:
+        raise RuntimeError(
+            f"only {len(rows)} training games for the totals model (need "
+            f"{MIN_TRAIN_GAMES}); refusing to fit."
+        )
     return totals.fit(rows, ys)
 
 

@@ -164,3 +164,58 @@ class TestTotalsBacktestFinding:
     def test_observed_rise_is_close_to_the_noise_band(self):
         noise = 1.96 * (0.25 / 381) ** 0.5
         assert abs(0.052 - noise) < 0.01, "the rise and the noise are the same size"
+
+
+class TestRefusesToFitOnNothing:
+    """
+    A model fitted on zero games still returns numbers — HFA 0.00 and every
+    coefficient zero — and would publish them as projections. The first
+    production run did exactly that: a missing parquet engine made every
+    season fail to load, the per-season handler swallowed it, and the log
+    read "trained on 0 games" before crashing later for an unrelated reason.
+    """
+
+    def test_fit_model_raises_rather_than_fitting_on_too_little(self, monkeypatch):
+        import pandas as pd
+        from jobs import project_week
+
+        monkeypatch.setattr(
+            project_week, "_season_team_games",
+            lambda season: (_ for _ in ()).throw(RuntimeError("no parquet engine")),
+        )
+        with pytest.raises(RuntimeError, match="refusing to fit"):
+            project_week.fit_model(pd.DataFrame(), 2026)
+
+    def test_the_error_names_the_seasons_that_failed(self, monkeypatch):
+        import pandas as pd
+        from jobs import project_week
+
+        monkeypatch.setattr(
+            project_week, "_season_team_games",
+            lambda season: (_ for _ in ()).throw(RuntimeError("no parquet engine")),
+        )
+        with pytest.raises(RuntimeError, match="no parquet engine"):
+            project_week.fit_model(pd.DataFrame(), 2026)
+
+
+class TestParquetEngineIsDeclared:
+    def test_pyarrow_is_in_requirements(self):
+        """
+        pandas.read_parquet ships no engine. Without pyarrow declared, every
+        play-by-play load works locally (wherever it happens to be installed)
+        and raises ImportError in production.
+        """
+        from pathlib import Path
+
+        reqs = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text()
+        assert "pyarrow" in reqs
+
+    def test_pandas_can_actually_read_parquet_here(self):
+        import io
+
+        import pandas as pd
+
+        buf = io.BytesIO()
+        pd.DataFrame({"a": [1, 2]}).to_parquet(buf)
+        buf.seek(0)
+        assert len(pd.read_parquet(buf)) == 2
