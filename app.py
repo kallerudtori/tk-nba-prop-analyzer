@@ -1197,6 +1197,154 @@ def optimize_model():
         return jsonify({"success": False, "error": str(exc)}), 500
 
 
+# ── NFL & Performance (Phase 3-8) ─────────────────────────────────────────────
+#
+# These routes read from Postgres via the shared core. They degrade to an
+# explicit error rather than a blank page when DATABASE_URL is unset, because
+# an empty Performance tab and a broken one look identical otherwise.
+
+@app.route("/nfl")
+def nfl_page():
+    return render_template("nfl.html")
+
+
+@app.route("/performance")
+def performance_page():
+    return render_template("performance.html")
+
+
+def _pg_session():
+    """Open a core session, or raise a message that names the fix."""
+    from core.db import DatabaseNotConfigured, session_scope
+    try:
+        return session_scope()
+    except DatabaseNotConfigured as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+@app.route("/api/nfl/games")
+def api_nfl_games():
+    """
+    This week's NFL projections.
+
+    Shadow mode: projections and their explanations are returned, the market
+    is shown alongside for reference, and no stake is recommended. An empty
+    list is a valid response.
+    """
+    from sqlalchemy import select
+    from core.config import NFL
+    from core.models import Game, Prediction
+
+    try:
+        with _pg_session() as session:
+            game_rows = session.execute(
+                select(Game)
+                .where(Game.sport == NFL, Game.status == "scheduled")
+                .order_by(Game.kickoff_utc)
+                .limit(32)
+            ).scalars().all()
+
+            out = []
+            season = week = None
+            for game in game_rows:
+                season, week = game.season, game.week
+                pred = session.execute(
+                    select(Prediction)
+                    .where(Prediction.game_id == game.id,
+                           Prediction.target == "spread")
+                    .order_by(Prediction.created_at.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                if pred is None:
+                    continue
+                out.append({
+                    "game_id": game.source_game_id,
+                    "home_team": game.home_team,
+                    "away_team": game.away_team,
+                    "kickoff_utc": game.kickoff_utc.isoformat() if game.kickoff_utc else None,
+                    "projected_margin": float(pred.projection) if pred.projection is not None else None,
+                    "win_probability": float(pred.win_probability) if pred.win_probability is not None else None,
+                    "closing_spread": None,
+                    "difference": None,
+                    "explanation": pred.explanation,
+                    "is_shadow": pred.is_shadow,
+                })
+            return jsonify({"success": True, "season": season, "week": week,
+                            "games": out, "mode": "shadow"})
+    except Exception as exc:
+        logger.error("api_nfl_games: %s", exc, exc_info=True)
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/nfl/props")
+def api_nfl_props():
+    """Prop projections, all flagged provisional until the model is graded."""
+    from sqlalchemy import select
+    from core.config import NFL
+    from core.models import Prediction
+
+    try:
+        with _pg_session() as session:
+            rows = session.execute(
+                select(Prediction)
+                .where(Prediction.sport == NFL, Prediction.target == "prop")
+                .order_by(Prediction.created_at.desc())
+                .limit(100)
+            ).scalars().all()
+            props = [{
+                "player": r.subject,
+                "stat": r.stat,
+                "mean": float(r.projection) if r.projection is not None else None,
+                "distribution": (r.distribution or {}).get("family"),
+                "line": None,
+                "prob_over": None,
+                "is_provisional": True,
+                "provisional_reason": (r.distribution or {}).get("provisional_reason"),
+            } for r in rows]
+            return jsonify({"success": True, "props": props})
+    except Exception as exc:
+        logger.error("api_nfl_props: %s", exc, exc_info=True)
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/performance")
+def api_performance():
+    """
+    Everything the Performance tab needs: CLV, calibration, buckets,
+    changelog and credit usage.
+    """
+    from sqlalchemy import select
+    from core import credits as credits_mod
+    from core.config import NFL
+    from core.learning import weekly_report
+    from core.models import ModelChangelog
+
+    sport = request.args.get("sport", NFL)
+    try:
+        with _pg_session() as session:
+            report = weekly_report(session, sport=sport)
+            changelog = session.execute(
+                select(ModelChangelog)
+                .where(ModelChangelog.sport == sport)
+                .order_by(ModelChangelog.created_at.desc())
+                .limit(25)
+            ).scalars().all()
+            budget = credits_mod.get_budget(session)
+
+            return jsonify({
+                "success": True,
+                **report.as_dict(),
+                "changelog": [{
+                    "event": c.event, "summary": c.summary,
+                    "created_at": c.created_at.isoformat(),
+                } for c in changelog],
+                "credits": budget.as_dict(),
+            })
+    except Exception as exc:
+        logger.error("api_performance: %s", exc, exc_info=True)
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":

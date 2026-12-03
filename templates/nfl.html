@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NFL Picks</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+
+<header class="app-header">
+  <div class="header-left">
+    <span class="logo-icon">🏈</span>
+    <h1 class="app-title">NFL</h1>
+    <span class="header-subtitle" id="nfl-week-label">—</span>
+  </div>
+  <div class="header-center">
+    <nav class="page-nav">
+      <a href="/"            class="page-nav-btn">Props</a>
+      <a href="/lines"       class="page-nav-btn">Game Lines</a>
+      <a href="/nfl"         class="page-nav-btn active">NFL</a>
+      <a href="/performance" class="page-nav-btn">Performance</a>
+      <a href="/settle"      class="page-nav-btn">Settle Bets</a>
+    </nav>
+  </div>
+  <div class="header-right"></div>
+</header>
+
+<main class="lines-main">
+
+  <!-- Shadow-mode notice. This is the honest state of the game model and is
+       rendered first so it cannot be missed. -->
+  <div class="top-pick-banner" id="shadow-banner">
+    <div class="tp-content">
+      <div class="tp-label">⚠️ Shadow mode — game model is not making picks</div>
+      <div class="tp-analysis" id="shadow-detail">
+        The game model was backtested walk-forward over 4,630 out-of-sample
+        games (2009–2025). It predicts margin nearly as well as the closing
+        line (RMSE 13.67 vs 13.12) but shows no edge against it: 50.3% ATS,
+        95% CI [48.9%, 51.8%], against a 52.4% break-even. It therefore
+        publishes projections and captures closing line value, but recommends
+        no stakes. If it beats the close over several live weeks it earns
+        pick rights.
+      </div>
+    </div>
+  </div>
+
+  <div class="day-tabs">
+    <button class="day-tab active" data-view="games">Games</button>
+    <button class="day-tab" data-view="props">Player Props</button>
+  </div>
+
+  <section class="sidebar-section" id="games-view">
+    <div class="section-header">
+      <h2>Projections this week</h2>
+      <span id="nfl-games-count" class="badge"></span>
+    </div>
+    <div id="nfl-games-container">
+      <p class="muted-text small">Loading…</p>
+    </div>
+  </section>
+
+  <section class="sidebar-section hidden" id="props-view">
+    <div class="section-header">
+      <h2>Player props</h2>
+      <span id="nfl-props-count" class="badge"></span>
+    </div>
+    <p class="muted-text small">
+      The prop model starts cold: no historical prop lines are cheaply
+      available, so it learns from our own captured snapshots. Confidence is
+      shown as <em>provisional</em> until roughly six weeks of graded
+      predictions exist. That label is literal, not a disclaimer.
+    </p>
+    <div id="nfl-props-container">
+      <p class="muted-text small">Loading…</p>
+    </div>
+  </section>
+
+</main>
+
+<script src="/static/js/nfl.js"></script>
+</body>
+</html>

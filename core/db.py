@@ -8,6 +8,7 @@ SQLite file silently loses every graded prediction on redeploy.
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Iterator
 
 from sqlalchemy import create_engine
@@ -24,17 +25,34 @@ class DatabaseNotConfigured(RuntimeError):
     pass
 
 
+def _database_url() -> str:
+    """
+    Resolve DATABASE_URL at call time, not import time.
+
+    `core.config.settings` is a module-level singleton built when the module
+    is first imported. Anything that imports it before the environment is
+    populated freezes an empty URL, and the failure is order-dependent and
+    confusing — it showed up as route tests passing alone and failing in the
+    full suite. Re-reading here means the engine is built from the
+    environment as it actually is when a connection is first needed.
+    """
+    from core.config import _normalise_db_url
+
+    return _normalise_db_url(os.getenv("DATABASE_URL", "")) or settings.database_url
+
+
 def get_engine() -> Engine:
     global _engine
     if _engine is None:
-        if not settings.database_url:
+        url = _database_url()
+        if not url:
             raise DatabaseNotConfigured(
                 "DATABASE_URL is not set. On Railway, add a PostgreSQL service "
                 "and reference it from the web service as "
                 "DATABASE_URL=${{Postgres.DATABASE_URL}}."
             )
         _engine = create_engine(
-            settings.database_url,
+            url,
             pool_pre_ping=True,   # Railway recycles connections aggressively
             pool_size=5,
             max_overflow=5,
