@@ -82,16 +82,48 @@ class GameModel:
     scales: np.ndarray = field(default_factory=lambda: np.ones(len(FEATURE_ORDER)))
 
     def as_params(self) -> dict:
+        """
+        Serialise for storage on a ModelVersion row.
+
+        The standardisation vectors travel with the coefficients: without
+        them the coefficients are meaningless, and a model reloaded without
+        them would produce confident nonsense rather than failing.
+        """
         return {
             "version": self.version,
-            "intercept_home_field": round(self.intercept, 4),
-            "sigma": round(self.sigma, 4),
+            "intercept_home_field": round(self.intercept, 6),
+            "sigma": round(self.sigma, 6),
             "n_train": self.n_train,
+            "feature_order": list(FEATURE_ORDER),
             "coefficients": {
-                name: round(float(c), 6)
-                for name, c in zip(FEATURE_ORDER, self.coefficients)
+                name: float(c) for name, c in zip(FEATURE_ORDER, self.coefficients)
             },
+            "means": {name: float(m) for name, m in zip(FEATURE_ORDER, self.means)},
+            "scales": {name: float(v) for name, v in zip(FEATURE_ORDER, self.scales)},
         }
+
+    @classmethod
+    def from_params(cls, params: dict) -> "GameModel":
+        """
+        Rebuild a stored model.
+
+        Reads by feature NAME rather than position, so adding a feature to
+        FEATURE_ORDER cannot silently shift an old model's coefficients onto
+        the wrong inputs — it just leaves the new feature at zero weight,
+        which is the correct behaviour for a model that never saw it.
+        """
+        coefficients = params.get("coefficients", {})
+        means = params.get("means", {})
+        scales = params.get("scales", {})
+        return cls(
+            coefficients=np.array([float(coefficients.get(n, 0.0)) for n in FEATURE_ORDER]),
+            intercept=float(params.get("intercept_home_field", 0.0)),
+            sigma=float(params.get("sigma", DEFAULT_MARGIN_SIGMA)),
+            n_train=int(params.get("n_train", 0)),
+            version=params.get("version", MODEL_VERSION),
+            means=np.array([float(means.get(n, 0.0)) for n in FEATURE_ORDER]),
+            scales=np.array([float(scales.get(n, 1.0)) or 1.0 for n in FEATURE_ORDER]),
+        )
 
 
 def build_feature_vector(features: dict) -> np.ndarray:

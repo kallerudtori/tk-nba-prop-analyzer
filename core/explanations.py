@@ -65,6 +65,16 @@ FACTOR_LABELS = {
     "wind_mph": "wind",
     "is_indoor": "indoor conditions",
     "is_divisional": "divisional familiarity",
+    # Totals model.
+    "combined_off_epa": "both offences' efficiency",
+    "combined_def_epa": "both defences' permissiveness",
+    "combined_pass_epa": "combined passing efficiency",
+    "combined_rush_epa": "combined rushing efficiency",
+    "combined_explosive": "combined explosive-play rate",
+    "combined_pace": "combined pace",
+    "wind_excess": "wind above the 10 mph threshold",
+    "precipitation_prob": "chance of precipitation",
+    "combined_rest": "combined rest",
 }
 
 # What would have to be observed for a factor's contribution to be wrong.
@@ -112,6 +122,22 @@ FALSIFIERS = {
     "altitude_gain_scaled": (
         "altitude does not tell — if the road team's fourth-quarter snap pace "
         "holds, the adjustment was wrong"
+    ),
+    "combined_off_epa": (
+        "neither offence performs — under 0.0 EPA per play between them by "
+        "halftime means the efficiency ratings were stale"
+    ),
+    "combined_pace": (
+        "the pace estimate is wrong — fewer than 120 combined plays means the "
+        "volume this total assumes never arrives"
+    ),
+    "wind_excess": (
+        "the wind does not hold — below 10 mph at kickoff removes the "
+        "suppression this projection applies"
+    ),
+    "combined_explosive": (
+        "the explosive plays do not come — no gain over 25 yards by the third "
+        "quarter means the rate was noise"
     ),
 }
 
@@ -201,8 +227,12 @@ def build(
             + (f" and {parts[-1]}" if len(parts) > 1 else parts[0] if parts else "")
             + "."
         )
-        if len(supporting) > 3:
-            read += f" {len(supporting) - 3} smaller factors point the same way."
+        extra = len(supporting) - 3
+        if extra > 0:
+            read += (
+                f" {extra} smaller factor{'s' if extra != 1 else ''} "
+                f"point{'' if extra != 1 else 's'} the same way."
+            )
 
     # ── The counter-argument ────────────────────────────────────────────
     if opposing:
