@@ -38,15 +38,137 @@ from nfl import nflverse, schedule
 from nfl.model import game_model, totals
 from nfl.model.features import RATING_COLUMNS, team_game_rows
 from nfl.model.ratings import compute_ratings, matchup_features
+from nfl.props import usage as prop_usage
+from nfl.props.model import project as project_prop
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("project_week")
 
 TRAIN_SEASONS = 6          # seasons of history used to fit the margin model
 
+# Players per team to project props for. Books do not post markets for deep
+# reserves, so projecting them spends effort on lines that do not exist.
+PROP_PLAYERS_PER_TEAM = 5
+
+# Stats projected per player, filtered by position below.
+PROP_STATS = {
+    "WR": ("receptions", "receiving_yards", "anytime_td"),
+    "TE": ("receptions", "receiving_yards", "anytime_td"),
+    "RB": ("rushing_yards", "rushing_attempts", "receptions", "anytime_td"),
+    "QB": (),          # passing props need a passer-volume model; not built yet
+}
+
 # Below this, refuse to fit rather than publish projections from a model that
 # learned nothing. Roughly two seasons.
 MIN_TRAIN_GAMES = 500
+
+
+def ensure_prop_version(session) -> ModelVersion:
+    """
+    The prop model version. Always a challenger: it starts cold.
+
+    No historical prop lines are cheaply available, so unlike the game model
+    there is nothing to backtest against. It learns from our own captured
+    snapshots, and every projection is flagged provisional until roughly six
+    weeks of graded predictions exist.
+    """
+    from nfl.props.model import MODEL_VERSION as PROP_VERSION
+
+    version = f"props-{PROP_VERSION}"
+    existing = session.execute(
+        select(ModelVersion).where(
+            ModelVersion.sport == NFL, ModelVersion.kind == "prop",
+            ModelVersion.version == version,
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return existing
+    model_version = ModelVersion(
+        sport=NFL, kind="prop", version=version, status="challenger",
+        params={"source": "volume-first usage model"},
+        notes=(
+            "Cold start. No historical prop lines are cheaply available, so "
+            "this model has never been backtested and learns from our own "
+            "captured line snapshots. Every projection is provisional until "
+            "~40 graded predictions exist."
+        ),
+    )
+    session.add(model_version)
+    session.flush()
+    return model_version
+
+
+def _project_props(session, *, model_version, games, profiles, availability) -> int:
+    """
+    Project player props for the week.
+
+    Usage profiles are built only from games already played (the caller passes
+    `through_week`), so a player's own performance in the game being predicted
+    never informs his projection.
+    """
+    written = 0
+    for game in games:
+        for team, opponent in ((game.home_team, game.away_team),
+                               (game.away_team, game.home_team)):
+            for profile in prop_usage.top_by_usage(
+                profiles, team, limit=PROP_PLAYERS_PER_TEAM
+            ):
+                stats = PROP_STATS.get(profile.position, ("receptions",))
+                for stat in stats:
+                    available = availability.get(profile.player_id, 1.0)
+                    if available <= 0.0:
+                        continue      # ruled out; no market worth projecting
+                    projection = project_prop(
+                        profile, stat, availability=available,
+                        graded_predictions=0,
+                    )
+                    if projection.projection.mean <= 0.05:
+                        continue      # no meaningful role in this stat
+                    store_prediction(
+                        session, sport=NFL, game_id=game.id,
+                        model_version_id=model_version.id, target="prop",
+                        subject=profile.player_name, stat=stat,
+                        projection=projection.projection.mean,
+                        distribution={
+                            **projection.projection.as_dict(),
+                            "provisional_reason": projection.provisional_reason,
+                            "team": profile.team,
+                            "opponent": opponent,
+                        },
+                        feature_snapshot=projection.features,
+                        attribution=projection.attribution,
+                        is_shadow=True,
+                    )
+                    written += 1
+    return written
+
+
+def _availability_map(session, season: int, week: int) -> dict:
+    """
+    Probability each player is active, from the injury snapshots.
+
+    Availability multiplies projected volume rather than acting as a flag: a
+    player at 72% to play is a genuinely smaller bet, not the same bet with a
+    warning attached.
+    """
+    from core.models import InjurySnapshot
+    from nfl.injuries import PLAY_PROBABILITY_PRIOR, trajectory
+
+    rows = session.execute(
+        select(InjurySnapshot).where(
+            InjurySnapshot.season == season, InjurySnapshot.week == week
+        )
+    ).scalars().all()
+    by_player: dict[str, list] = {}
+    for row in rows:
+        by_player.setdefault(row.gsis_id, []).append(row)
+    out = {}
+    for gsis, snaps in by_player.items():
+        t = trajectory(snaps)
+        out[gsis] = t.get("play_probability_prior")
+        if out[gsis] is None:
+            out[gsis] = PLAY_PROBABILITY_PRIOR.get(t.get("report_status"), 1.0)
+    return out
 
 
 def ensure_totals_version(session, params: dict) -> ModelVersion:
@@ -356,6 +478,25 @@ def main() -> int:
             games=games, ratings=ratings, sched=week_rows, pace=pace,
         )
         logger.info("stored %d totals projections", t_written)
+
+        # ── Player props ────────────────────────────────────────────────
+        try:
+            pbp = nflverse.load_play_by_play(args.season)
+            snaps = nflverse.load_snap_counts(args.season)
+            profiles = prop_usage.build_profiles(pbp, snaps, through_week=args.week)
+            availability = _availability_map(session, args.season, args.week)
+            prop_version = ensure_prop_version(session)
+            p_written = _project_props(
+                session, model_version=prop_version, games=games,
+                profiles=profiles, availability=availability,
+            )
+            logger.info("stored %d prop projections (%d usage profiles, "
+                        "%d players with injury status)",
+                        p_written, len(profiles), len(availability))
+        except Exception as exc:
+            # Props failing must not discard the game projections already
+            # committed above; they are the more established output.
+            logger.error("prop projection failed: %s", exc, exc_info=True)
 
     if args.skip_odds:
         logger.info("--skip-odds set; market join skipped")

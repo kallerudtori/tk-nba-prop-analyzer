@@ -98,6 +98,9 @@ function propCard(p) {
       <div class="pick-info">
         <div class="pick-name">${p.player} — ${p.stat.replace(/_/g, " ")}</div>
         <div class="pick-sub">
+          ${p.team || ""}${p.game ? ` · ${p.game}` : ""}
+        </div>
+        <div class="pick-sub">
           Projection <strong>${fmt(p.mean, 2)}</strong>
           · ${p.distribution}
           ${p.line !== null && p.line !== undefined
