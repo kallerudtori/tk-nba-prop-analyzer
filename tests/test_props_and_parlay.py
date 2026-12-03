@@ -225,3 +225,75 @@ class TestParlayPricing:
         joint, corr = joint_probability(legs)
         assert np.all(np.linalg.eigvalsh(corr) > -1e-8)
         assert 0.0 <= joint <= 1.0
+
+
+class TestVolumeShrinkage:
+    """
+    An earlier version regressed efficiency toward a positional prior but used
+    volume share raw. That is not a defensible asymmetry: both are rates
+    estimated from the same handful of games.
+
+    It showed up live. The largest receiving projection on the board was 122
+    yards, built on a 40.6% target share measured over three games — a share
+    no NFL receiver sustains (the league leader runs ~30-32%).
+    """
+
+    DROPBACK_RATE = 0.58     # mirrors the rate inside project()
+
+    @staticmethod
+    def _wr(share: float, games: int) -> UsageProfile:
+        return UsageProfile(
+            player_id="x", player_name="Test WR", team="PHI", position="WR",
+            games_observed=games, target_share=share, catch_rate=0.65,
+            yards_per_target=8.0,
+        )
+
+    def test_three_game_sample_is_pulled_toward_the_prior(self):
+        """The live case: 40.6% over three games projected 122 yards."""
+        small = project(self._wr(0.406, 3), "receiving_yards",
+                        expected_team_plays=63)
+        assert small.projection.mean < 90
+
+    def test_full_season_sample_is_largely_trusted(self):
+        """
+        Shrinkage has to be sample-size-dependent, not a blanket haircut: a
+        receiver with sixteen games of a 33% share has earned that share.
+        """
+        raw = 0.33
+        full = project(self._wr(raw, 16), "receiving_yards",
+                       expected_team_plays=63)
+        unregressed = 63 * self.DROPBACK_RATE * raw * 8.0
+        assert full.projection.mean > 0.9 * unregressed
+
+    def test_shrinkage_is_monotone_in_sample_size(self):
+        """More games on the same above-prior share must never project lower."""
+        means = [
+            project(self._wr(0.35, g), "receiving_yards",
+                    expected_team_plays=63).projection.mean
+            for g in (2, 4, 8, 16)
+        ]
+        assert means == sorted(means)
+
+    def test_no_recorded_carries_means_no_rushing_projection(self):
+        """
+        The prior must not invent opportunity. A receiver with zero carries
+        projects zero rushing yards, not a replacement back's workload.
+
+        Compared against a small epsilon rather than exactly zero: the gamma
+        builder floors its mean to keep the distribution non-degenerate. The
+        failure this guards against is a projection near the prior's ~25
+        yards, which no epsilon hides.
+        """
+        wr = self._wr(0.25, 8)
+        assert project(wr, "rushing_yards",
+                       expected_team_plays=63).projection.mean < 0.01
+
+    def test_elite_receiving_projections_stay_in_a_plausible_band(self):
+        """
+        A guard on the output, not just the input. An elite NFL WR averages
+        75-90 receiving yards per game; a *mean* projection far above that is
+        a modelling failure whatever produced it.
+        """
+        elite = project(self._wr(0.32, 10), "receiving_yards",
+                        expected_team_plays=65)
+        assert 60 < elite.projection.mean < 110
