@@ -506,6 +506,30 @@ def main() -> int:
     return _join_market(args.season, args.week)
 
 
+def _match_event_to_game(session, event: dict, season: int, week: int):
+    """
+    Match an Odds API event to a scheduled game by team.
+
+    The feed gives full display names ("Kansas City Chiefs") while the
+    schedule stores nflverse codes ("KC"), so the join needs the name table
+    rather than a string comparison.
+    """
+    from nfl.teams import resolve_by_name
+
+    home = resolve_by_name(event.get("home_team"))
+    away = resolve_by_name(event.get("away_team"))
+    if not home or not away:
+        logger.warning("unresolved odds event teams: %r vs %r",
+                       event.get("home_team"), event.get("away_team"))
+        return None
+    return session.execute(
+        select(Game).where(
+            Game.sport == NFL, Game.season == season, Game.week == week,
+            Game.home_team == home.code, Game.away_team == away.code,
+        )
+    ).scalar_one_or_none()
+
+
 def _join_market(season: int, week: int) -> int:
     """
     Fetch the market and snapshot it against already-stored predictions.
@@ -530,13 +554,15 @@ def _join_market(season: int, week: int) -> int:
             return 1
 
         captured = 0
+        matched = 0
         for event in response.data or []:
-            game = session.execute(
-                select(Game).where(
-                    Game.sport == NFL, Game.season == season, Game.week == week,
-                    Game.odds_event_id == event.get("id"),
-                )
-            ).scalar_one_or_none()
+            game = _match_event_to_game(session, event, season, week)
+            if game is not None and not game.odds_event_id:
+                # Persist the match so downstream jobs (prop pricing, closing
+                # capture) can find the event without re-deriving it. Nothing
+                # set this before, so every per-event lookup found no games.
+                game.odds_event_id = event.get("id")
+                matched += 1
             rows = parse_event_payload(event, book_filter="draftkings")
             if not rows:
                 continue
@@ -547,8 +573,10 @@ def _join_market(season: int, week: int) -> int:
             )
             captured += len(rows)
 
-        logger.info("captured %d market snapshots for %d credits",
-                    captured, response.credits_charged)
+        session.flush()
+        logger.info("captured %d market snapshots for %d credits; "
+                    "matched %d games to odds events",
+                    captured, response.credits_charged, matched)
     return 0
 
 

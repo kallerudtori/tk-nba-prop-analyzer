@@ -80,6 +80,31 @@ for _t in TEAMS:
         BY_CODE[_a] = _t
 
 
+# Full-name lookup, for joining The Odds API (which says "Kansas City
+# Chiefs") to nflverse (which says "KC"). Built from the table above so the
+# two can never drift apart.
+BY_NAME: dict[str, NflTeam] = {t.name.lower(): t for t in TEAMS}
+# Nickname alone, which some feeds use.
+BY_NICKNAME: dict[str, NflTeam] = {t.name.rsplit(" ", 1)[-1].lower(): t for t in TEAMS}
+
+
+def resolve_by_name(name: str | None) -> NflTeam | None:
+    """
+    Team from a full display name, as The Odds API returns it.
+
+    Falls back to the nickname so "Washington Commanders" and "Commanders"
+    both resolve. Without this the odds feed cannot be joined to the schedule
+    at all, and every game silently has no market.
+    """
+    if not name:
+        return None
+    key = name.strip().lower()
+    if key in BY_NAME:
+        return BY_NAME[key]
+    nickname = key.rsplit(" ", 1)[-1]
+    return BY_NICKNAME.get(nickname)
+
+
 def resolve(code: str | None) -> NflTeam | None:
     """Canonical team for any historical or current abbreviation."""
     if not code:
