@@ -31,6 +31,7 @@ MARKET_MODULES = frozenset({
     "core.snapshots",
     "core.credits",
     "core.picks",
+    "nfl.market",
     "services.odds",
 })
 
