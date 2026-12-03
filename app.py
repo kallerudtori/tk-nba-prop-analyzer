@@ -1308,30 +1308,68 @@ def api_nfl_games():
 
 @app.route("/api/nfl/props")
 def api_nfl_props():
-    """Prop projections, all flagged provisional until the model is graded."""
+    """
+    Player prop projections for the upcoming week.
+
+    Scoped to one week and de-duplicated to the latest projection per
+    (game, player, stat). Predictions are append-only, so a re-run writes a
+    new row rather than replacing one, and without this the page would list
+    the same player once per job run.
+    """
     from sqlalchemy import select
     from core.config import NFL
-    from core.models import Prediction
+    from core.models import Game, Prediction
 
     try:
         with _pg_session() as session:
+            next_week = session.execute(
+                select(Game.season, Game.week)
+                .join(Prediction, Prediction.game_id == Game.id)
+                .where(Game.sport == NFL, Game.status == "scheduled",
+                       Prediction.target == "prop", Game.week.isnot(None))
+                .order_by(Game.kickoff_utc)
+                .limit(1)
+            ).first()
+            if next_week is None:
+                return jsonify({"success": True, "season": None, "week": None,
+                                "props": []})
+
+            season, week = next_week
             rows = session.execute(
-                select(Prediction)
-                .where(Prediction.sport == NFL, Prediction.target == "prop")
+                select(Prediction, Game)
+                .join(Game, Game.id == Prediction.game_id)
+                .where(Prediction.sport == NFL, Prediction.target == "prop",
+                       Game.season == season, Game.week == week)
                 .order_by(Prediction.created_at.desc())
-                .limit(100)
-            ).scalars().all()
-            props = [{
-                "player": r.subject,
-                "stat": r.stat,
-                "mean": float(r.projection) if r.projection is not None else None,
-                "distribution": (r.distribution or {}).get("family"),
-                "line": None,
-                "prob_over": None,
-                "is_provisional": True,
-                "provisional_reason": (r.distribution or {}).get("provisional_reason"),
-            } for r in rows]
-            return jsonify({"success": True, "props": props})
+            ).all()
+
+            seen = set()
+            props = []
+            for pred, game in rows:
+                key = (game.id, pred.subject, pred.stat)
+                if key in seen:
+                    continue          # keep only the most recent projection
+                seen.add(key)
+                dist = pred.distribution or {}
+                props.append({
+                    "player": pred.subject,
+                    "stat": pred.stat,
+                    "team": dist.get("team"),
+                    "opponent": dist.get("opponent"),
+                    "game": f"{game.away_team} @ {game.home_team}",
+                    "mean": float(pred.projection) if pred.projection is not None else None,
+                    "distribution": dist.get("family"),
+                    "line": None,
+                    "prob_over": None,
+                    "is_provisional": True,
+                    "provisional_reason": dist.get("provisional_reason"),
+                })
+
+            # Largest projections first — those are the markets books actually
+            # post, and the ones worth reading.
+            props.sort(key=lambda p: p["mean"] or 0, reverse=True)
+            return jsonify({"success": True, "season": season, "week": week,
+                            "props": props})
     except Exception as exc:
         logger.error("api_nfl_props: %s", exc, exc_info=True)
         return jsonify({"success": False, "error": str(exc)}), 500
