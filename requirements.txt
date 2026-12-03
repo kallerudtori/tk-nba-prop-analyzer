@@ -9,6 +9,10 @@ pytz>=2024.1
 pandas>=2.2.0
 numpy>=1.26.0
 scipy>=1.13.0
+# Parquet engine for nflverse play-by-play. pandas.read_parquet has no
+# built-in engine, so without this every pbp load raises ImportError at
+# runtime while importing fine locally wherever it happens to be installed.
+pyarrow>=16.0.0
 
 # NBA
 nba_api>=1.4.1
