@@ -29,7 +29,7 @@ from nfl.props import distributions
 logger = logging.getLogger(__name__)
 
 MODEL_KIND = "prop"
-MODEL_VERSION = "0.1.0"
+MODEL_VERSION = "0.2.0"
 
 # Graded predictions before prop confidence stops being provisional. Roughly
 # six NFL weeks of picks.
@@ -39,6 +39,29 @@ CALIBRATION_THRESHOLD = 40
 # is the noisiest input in the chain, and a receiver who averaged 18 yards per
 # catch over three games has told you very little.
 EFFICIENCY_REGRESSION_GAMES = 8.0
+
+# Volume share is regressed too, and for the same reason. An earlier version
+# regressed only efficiency, which was inconsistent: a 40.6% target share over
+# three games is no more trustworthy than an 18-yard-per-target average over
+# three games, and it drove the single largest projection on the board.
+# League-leading target share is roughly 30-32%, so 40.6% was noise presented
+# as a role.
+#
+# Lower than the efficiency constant because share stabilises faster — it is
+# bounded, and a player's snap count constrains it — so three games carry real
+# information about role even when they say little about efficiency.
+USAGE_REGRESSION_GAMES = 3.0
+
+# Priors are the share a rotation player at that position typically commands,
+# not a league average across all players (which would be dragged down by
+# deep reserves who never see the field).
+POSITION_USAGE_PRIOR = {
+    "WR": {"target_share": 0.15, "carry_share": 0.01},
+    "TE": {"target_share": 0.12, "carry_share": 0.00},
+    "RB": {"target_share": 0.08, "carry_share": 0.35},
+    "QB": {"target_share": 0.00, "carry_share": 0.10},
+}
+DEFAULT_USAGE_PRIOR = {"target_share": 0.10, "carry_share": 0.05}
 
 # Positional priors for yards per opportunity, used as the regression target.
 POSITION_EFFICIENCY_PRIOR = {
@@ -98,12 +121,28 @@ class PropProjection:
     warnings: list = field(default_factory=list)
 
 
-def _regress(observed: float | None, prior: float, games: int) -> float:
+def _regress(observed: float | None, prior: float, games: int,
+             k: float = EFFICIENCY_REGRESSION_GAMES) -> float:
     """Shrink an observed rate toward a positional prior by sample size."""
     if observed is None:
         return prior
-    w = games / (games + EFFICIENCY_REGRESSION_GAMES)
+    w = games / (games + k)
     return w * observed + (1 - w) * prior
+
+
+def _regressed_share(usage: "UsageProfile", key: str) -> float:
+    """
+    A player's volume share, shrunk toward the prior for his position.
+
+    Returns 0.0 rather than the prior when the player has never recorded this
+    kind of opportunity: a receiver with no carries should project zero rushing
+    yards, not a replacement-level back's workload.
+    """
+    observed = getattr(usage, key, None)
+    if not observed:
+        return 0.0
+    prior = POSITION_USAGE_PRIOR.get(usage.position, DEFAULT_USAGE_PRIOR).get(key, 0.0)
+    return _regress(observed, prior, usage.games_observed, k=USAGE_REGRESSION_GAMES)
 
 
 def project(
@@ -143,7 +182,7 @@ def project(
     contributions: dict[str, float] = {}
 
     if stat == "receptions":
-        share = usage.target_share or 0.0
+        share = _regressed_share(usage, "target_share")
         targets = plays * 0.58 * share            # ~58% of plays are dropbacks
         catch = _regress(usage.catch_rate, prior.get("catch_rate", 0.65), games)
         mean = targets * catch * opponent_adjustment * availability
@@ -155,7 +194,7 @@ def project(
         }
 
     elif stat in ("receiving_yards",):
-        share = usage.target_share or 0.0
+        share = _regressed_share(usage, "target_share")
         targets = plays * 0.58 * share
         ypt = _regress(usage.yards_per_target, prior.get("yards_per_target", 8.0), games)
         mean = targets * ypt * opponent_adjustment * availability
@@ -167,7 +206,7 @@ def project(
         }
 
     elif stat in ("rushing_yards",):
-        share = usage.carry_share or 0.0
+        share = _regressed_share(usage, "carry_share")
         carries = plays * 0.42 * share
         ypc = _regress(usage.yards_per_carry, prior.get("yards_per_carry", 4.3), games)
         mean = carries * ypc * opponent_adjustment * availability
@@ -179,13 +218,21 @@ def project(
         }
 
     elif stat in ("rushing_attempts",):
-        share = usage.carry_share or 0.0
+        share = _regressed_share(usage, "carry_share")
         mean = plays * 0.42 * share * availability
         contributions = {"carry_share": round(share, 4),
                          "expected_plays": round(plays, 2)}
 
     elif stat == "anytime_td":
-        rz = usage.red_zone_share or (usage.target_share or usage.carry_share or 0.0)
+        rz = usage.red_zone_share or (
+            _regressed_share(usage, "target_share")
+            or _regressed_share(usage, "carry_share")
+        )
+        rz = _regress(
+            rz, POSITION_USAGE_PRIOR.get(usage.position, DEFAULT_USAGE_PRIOR)
+            .get("target_share", 0.1),
+            usage.games_observed, k=USAGE_REGRESSION_GAMES,
+        ) if rz else 0.0
         # Teams average roughly 2.3 offensive touchdowns a game.
         mean = 2.3 * rz * opponent_adjustment * availability
         contributions = {

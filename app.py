@@ -1351,11 +1351,23 @@ def api_nfl_props():
                     continue          # keep only the most recent projection
                 seen.add(key)
                 dist = pred.distribution or {}
+                team = dist.get("team")
+                # From the player's own perspective. Showing the team and then
+                # the raw matchup rendered as "PHI - IND @ PHI", naming his
+                # team twice and leaving the reader to work out which side he
+                # is on.
+                if team == game.home_team:
+                    matchup = f"{team} vs {game.away_team}"
+                elif team == game.away_team:
+                    matchup = f"{team} @ {game.home_team}"
+                else:
+                    matchup = f"{game.away_team} @ {game.home_team}"
                 props.append({
                     "player": pred.subject,
                     "stat": pred.stat,
-                    "team": dist.get("team"),
+                    "team": team,
                     "opponent": dist.get("opponent"),
+                    "matchup": matchup,
                     "game": f"{game.away_team} @ {game.home_team}",
                     "mean": float(pred.projection) if pred.projection is not None else None,
                     "distribution": dist.get("family"),
