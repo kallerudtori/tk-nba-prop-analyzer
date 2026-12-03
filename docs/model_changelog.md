@@ -1,3 +1,11 @@
+# Model changelog
+
+Every change that alters what a model outputs, with the reason and the
+measured effect. A version bump without an entry here is a defect.
+
+The `model_changelog` table carries the machine-readable record used by the
+promotion logic; this file is the human account of *why* each change was
+made, which the table has no column for.
 
 ## prop model 0.2.0 — volume shrinkage
 
